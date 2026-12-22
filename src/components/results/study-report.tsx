@@ -81,6 +81,7 @@ export function StudyFocusCard({
 export function QuestionStudyReport({
   locale,
   t,
+  recognizedAnswer,
   feedback,
   didWellZh,
   didWellEn,
@@ -93,6 +94,7 @@ export function QuestionStudyReport({
 }: {
   locale: Locale;
   t: Dictionary;
+  recognizedAnswer?: string | null;
   feedback?: string | null;
   didWellZh?: string | null;
   didWellEn?: string | null;
@@ -107,6 +109,7 @@ export function QuestionStudyReport({
   const weakness = localeText(locale, weaknessZh, weaknessEn);
   const mistakes = localeText(locale, mistakesToWatchZh, mistakesToWatchEn);
   const improve = localeText(locale, howToImproveZh, howToImproveEn);
+  const recognized = recognizedAnswer?.trim() ?? "";
   const hasStudy = Boolean(didWell || weakness || mistakes || improve);
   const overview = feedback?.trim() ?? "";
   const overviewMatchesLocale = overview
@@ -115,7 +118,7 @@ export function QuestionStudyReport({
       : /[\u4e00-\u9fff]/.test(overview)
     : false;
 
-  if (!hasStudy) {
+  if (!hasStudy && !recognized) {
     return overview ? (
       <p className="leading-relaxed text-[var(--ink)]">{overview}</p>
     ) : (
@@ -125,18 +128,30 @@ export function QuestionStudyReport({
 
   return (
     <div className="space-y-3">
+      {recognized ? (
+        <section className="rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2.5">
+          <h4 className="text-xs font-semibold text-[var(--muted)]">
+            {t.studyRecognizedAnswer}
+          </h4>
+          <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink)]">
+            {recognized}
+          </p>
+        </section>
+      ) : null}
       {overviewMatchesLocale ? (
         <p className="text-sm leading-relaxed text-[var(--ink-secondary,var(--muted))]">
           <span className="font-semibold text-[var(--ink)]">{t.studyOverview}. </span>
           {overview}
         </p>
       ) : null}
-      <div className="grid gap-2">
-        <StudyBlock title={t.studyDidWell} body={didWell} tone="good" />
-        <StudyBlock title={t.studyWeakness} body={weakness} tone="weak" />
-        <StudyBlock title={t.studyMistakes} body={mistakes} tone="watch" />
-        <StudyBlock title={t.studyImprove} body={improve} tone="next" />
-      </div>
+      {hasStudy ? (
+        <div className="grid gap-2">
+          <StudyBlock title={t.studyDidWell} body={didWell} tone="good" />
+          <StudyBlock title={t.studyWeakness} body={weakness} tone="weak" />
+          <StudyBlock title={t.studyMistakes} body={mistakes} tone="watch" />
+          <StudyBlock title={t.studyImprove} body={improve} tone="next" />
+        </div>
+      ) : null}
     </div>
   );
 }

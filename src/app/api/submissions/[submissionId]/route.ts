@@ -63,6 +63,7 @@ export async function GET(_request: Request, context: Ctx) {
             itemType: q.itemType,
             score: q.score,
             maxScore: q.maxScore,
+            recognizedAnswer: q.recognizedAnswer,
             feedback: q.feedback,
             didWellZh: q.didWellZh,
             didWellEn: q.didWellEn,

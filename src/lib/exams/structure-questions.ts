@@ -55,6 +55,8 @@ export type StructurePartView = {
   teachingContent: string;
   teachingContentZh: string;
   teachingContentEn: string;
+  modelAnswer: string;
+  markingCriteria: string;
 };
 
 export type StructureQuestionGroup = {
@@ -125,9 +127,34 @@ export function scanPageSystemPrompt(base: string): string {
   return `${base.trim()}\n\n${STRUCTURE_PROMPT_ADDENDUM}\n\n${SCAN_BATCH_OVERRIDE}`;
 }
 
+/**
+ * Clean, non-contradictory system prompt for page-batch extraction of a question paper.
+ * Does not instruct the model to return every question on the paper or fabricate scores.
+ */
+export function buildPaperBatchSystemPrompt(base?: string): string {
+  const custom = base?.trim();
+  const baseLine = custom
+    ? `Follow school preferences where compatible with these batch rules: ${custom.slice(0, 1200)}`
+    : "You are an experienced Hong Kong secondary-school exam analyst.";
+  return [
+    baseLine,
+    "Extract ONLY the numbered questions whose printed wording is visible on the attached question-paper page image(s).",
+    "Do NOT invent questions, parts, or marks that are not printed on these pages. Omit questions not visible here.",
+    "Copy the shared stem and every part's prompt verbatim in the paper's language (do not summarise, translate, or substitute syllabus outcomes).",
+    "Keep nested sub-parts separate using labels like a, b, b(i), b(ii), or 甲, 乙.",
+    "If a question has no sub-parts, return one entry in parts with partKey \"\".",
+    "maxScore must be the exact printed mark for that part (e.g. from (3 marks), （2 分）, [4]); use 0 if no mark is printed on these pages.",
+    "Write topic, itemType, questionCategory, assessmentObjective, and difficultyPoints concisely (1 sentence each) in Traditional Chinese (Hong Kong) if the paper is Chinese, or matching the paper language. You may also provide bilingual objects {\"zh\":\"...\",\"en\":\"...\"}.",
+    "Reply with JSON only:",
+    '{"questions":[{"questionKey":"1","workingNote":"short check note","stem":"shared stem verbatim","topic":"string","itemType":"string","questionCategory":"string","maxScore":0,"assessmentObjective":"string","difficultyPoints":"string","parts":[{"partKey":"a","prompt":"part wording verbatim","maxScore":2,"itemType":"string","assessmentObjective":"string","difficultyPoints":"string"}]}]}',
+  ].join("\n");
+}
+
+const PARENT_KEY_PATTERN = /^(?:[A-Za-z甲乙丙丁]-?)?\d+$/i;
+
 export function formatMarkAllocation(allocation: Record<string, number>): string {
   return Object.entries(allocation)
-    .sort((a, b) => Number(a[0]) - Number(b[0]))
+    .sort((a, b) => Number(a[0]) - Number(b[0]) || a[0].localeCompare(b[0]))
     .map(([key, score]) => `${key}=${score}`)
     .join(", ");
 }
@@ -146,7 +173,7 @@ export function readMarkAllocation(parsed: unknown): Record<string, number> {
     const row = item as Record<string, unknown>;
     const rawKey = textOf(row.questionKey || row.key || row.question).replace(/^Q/i, "");
     const parent = splitQuestionKey(rawKey).parentKey || rawKey;
-    if (!/^\d+$/.test(parent)) continue;
+    if (!PARENT_KEY_PATTERN.test(parent)) continue;
     const score = marks(row.maxScore ?? row.marks ?? row.score, 0);
     if (score <= 0) continue;
     out[parent] = score;
@@ -291,6 +318,63 @@ export function reconcileToMarkAllocation(
   return { rows: next, allocation };
 }
 
+/**
+ * Safe reconciliation for live extraction:
+ * - Ignores blank score grids.
+ * - For an undivided single-row question, uses the printed cover total when present.
+ * - For multi-part questions, updates marks ONLY when every part has a printed mark
+ *   in its prompt text AND those printed marks sum exactly to the cover total.
+ * - Never scales missing parts into fake fractional marks (like 3.5 / 3.5).
+ */
+export function applyPrintedPartMarksOnly(
+  rows: FlatStructureQuestion[],
+  allocation: Record<string, number>,
+): { rows: FlatStructureQuestion[]; allocation: Record<string, number>; mismatched: string[] } {
+  if (Object.keys(allocation).length === 0) {
+    return { rows, allocation, mismatched: [] };
+  }
+  if (isBlankScoreGrid(rows, allocation)) {
+    return { rows, allocation: {}, mismatched: [] };
+  }
+
+  const groups = new Map<string, FlatStructureQuestion[]>();
+  const order: string[] = [];
+  for (const row of rows) {
+    if (!groups.has(row.parentKey)) {
+      groups.set(row.parentKey, []);
+      order.push(row.parentKey);
+    }
+    groups.get(row.parentKey)!.push(row);
+  }
+
+  const mismatched: string[] = [];
+  const next = order.flatMap((parent) => {
+    const group = groups.get(parent)!;
+    const expected = allocation[parent];
+    if (!expected) return group;
+
+    const sum = group.reduce((acc, row) => acc + (row.maxScore || 0), 0);
+    if (sum === expected) return group;
+
+    const printed = group.map((row) => printedPartMark(row.prompt));
+    if (printed.every((score): score is number => score != null)) {
+      const printedSum = printed.reduce((acc, score) => acc + score, 0);
+      if (printedSum === expected) {
+        return group.map((row, index) => ({ ...row, maxScore: printed[index]! }));
+      }
+    }
+
+    if (group.length === 1 && !group[0]!.partKey.trim()) {
+      return [{ ...group[0]!, maxScore: expected }];
+    }
+
+    mismatched.push(parent);
+    return group;
+  });
+
+  return { rows: next, allocation, mismatched };
+}
+
 export function scanBatchInstruction(
   from: number,
   to: number,
@@ -388,17 +472,89 @@ function marks(value: unknown, fallback: number): number {
   return fallback;
 }
 
+function foldParens(text: string): string {
+  return text.replace(/（/g, "(").replace(/）/g, ")");
+}
+
+function stripLeadingZerosParent(parent: string): string {
+  const m = /^([A-Za-z甲乙丙丁]-?)?0*(\d+)$/.exec(parent);
+  if (!m) return parent.toLowerCase();
+  const prefix = (m[1] ?? "").toLowerCase();
+  return `${prefix}${Number(m[2])}`;
+}
+
+/**
+ * Canonical lookup key so variations like "1(b(i))", "1(b)(i)", "Q1 (b)(i)",
+ * "1b(i)", and "第1題(b)(i)" all match each other.
+ */
+export function normalizeQuestionKeyForLookup(raw: string): string {
+  let s = foldParens(foldDigits(raw.trim()));
+  s = s.replace(/^第\s*/, "").replace(/\s*題(?=\s|$|\()/g, "");
+  s = s.replace(/^[Qq]\s*(?=\d)/, "");
+  s = s.replace(/[.．、:：]\s*$/, "");
+  s = s.replace(/\s+/g, "");
+
+  const onlyParen = /^\((\d+)\)$/.exec(s);
+  if (onlyParen) return onlyParen[1];
+
+  const nestedWrapped = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)\(([a-zA-Z])\(([ivxIVX]+|\d+)\)\)$/.exec(s);
+  if (nestedWrapped) {
+    return `${stripLeadingZerosParent(nestedWrapped[1])}(${nestedWrapped[2]!.toLowerCase()})(${nestedWrapped[3]!.toLowerCase()})`;
+  }
+
+  const nested = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)(?:\(([a-zA-Z])\)\(([ivxIVX]+|\d+)\)|([a-zA-Z])\(([ivxIVX]+|\d+)\))$/.exec(s);
+  if (nested) {
+    const letter = (nested[2] ?? nested[4])!.toLowerCase();
+    const sub = (nested[3] ?? nested[5])!.toLowerCase();
+    return `${stripLeadingZerosParent(nested[1])}(${letter})(${sub})`;
+  }
+
+  const single = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)\(?([a-zA-Z]|[ivxIVX]+)\)?$/.exec(s);
+  if (single) {
+    return `${stripLeadingZerosParent(single[1])}(${single[2]!.toLowerCase()})`;
+  }
+
+  return stripLeadingZerosParent(s);
+}
+
 /** "Q1", "第1題", "（2）", "1." and full-width digits all become the question number. */
 export function canonicalQuestionNumber(raw: string): string {
   const folded = foldDigits(raw.trim());
   const stripped = folded.replace(/^[（(]\s*/, "").replace(/[)）]\s*$/, "");
   const match = stripped.match(/^(?:第\s*)?(?:Q|題)?\s*0*(\d+)\s*(?:題)?[.．、]?\s*$/i);
-  if (!match) return raw.trim();
-  return String(Number(match[1]));
+  if (match) return String(Number(match[1]));
+  const alpha = stripped.match(/^(?:第\s*)?([A-Za-z甲乙丙丁]\s*-?\s*)0*(\d+)\s*(?:題)?[.．、]?\s*$/i);
+  if (alpha) return `${alpha[1].replace(/\s+/g, "").toUpperCase()}${Number(alpha[2])}`;
+  return raw.trim();
 }
 
 export function splitQuestionKey(key: string): { parentKey: string; partKey: string } {
   const trimmed = key.trim();
+  const folded = foldParens(foldDigits(trimmed));
+  // Nested format: "1(b)(i)", "Q1(b)(i)", "A1(b)(ii)"
+  const nestedTwoParen = /^(.*?)\(([a-zA-Z])\)\(([ivxIVX]+|\d+)\)$/i.exec(folded);
+  if (nestedTwoParen?.[1]?.trim()) {
+    return {
+      parentKey: canonicalQuestionNumber(nestedTwoParen[1].trim()),
+      partKey: `${nestedTwoParen[2]}(${nestedTwoParen[3]})`,
+    };
+  }
+  // Nested wrapped format: "1(b(i))"
+  const nestedWrap = /^(.*?)\(([a-zA-Z])\(([ivxIVX]+|\d+)\)\)$/i.exec(folded);
+  if (nestedWrap?.[1]?.trim()) {
+    return {
+      parentKey: canonicalQuestionNumber(nestedWrap[1].trim()),
+      partKey: `${nestedWrap[2]}(${nestedWrap[3]})`,
+    };
+  }
+  // Nested prefix format: "1b(i)"
+  const nestedCompact = /^((?:Q|第)?\s*(?:[A-Za-z甲乙丙丁]-?)?\d+)([a-zA-Z])\(([ivxIVX]+|\d+)\)$/i.exec(folded);
+  if (nestedCompact) {
+    return {
+      parentKey: canonicalQuestionNumber(nestedCompact[1].trim()),
+      partKey: `${nestedCompact[2]}(${nestedCompact[3]})`,
+    };
+  }
   const paren = trimmed.match(/^(.*?)[(（]\s*([a-z0-9ivx]+)\s*[)）]$/i);
   if (paren?.[1]?.trim()) {
     return { parentKey: canonicalQuestionNumber(paren[1].trim()), partKey: paren[2] };
@@ -546,6 +702,8 @@ export function groupStructureQuestions(rows: FlatStructureQuestion[]): Structur
       teachingContent: item.teachingContent,
       teachingContentZh: item.teachingContentZh,
       teachingContentEn: item.teachingContentEn,
+      modelAnswer: item.modelAnswer,
+      markingCriteria: item.markingCriteria,
     }));
     const sum = parts.reduce((total, part) => total + (part.maxScore || 0), 0);
     return {
@@ -595,7 +753,7 @@ export function preferQuestionWording(rows: FlatStructureQuestion[]): FlatStruct
  * in a single sentence.
  */
 export function usableScanQuestion(item: DigestedQuestion): boolean {
-  if (!/^\d+$/.test(item.questionKey)) return false;
+  if (!PARENT_KEY_PATTERN.test(item.questionKey)) return false;
   if (item.rows.length === 0) return false;
   if (item.rows.some((row) => /shared stem/i.test(`${row.stem} ${row.prompt}`))) {
     return false;
@@ -754,14 +912,19 @@ export function applySyllabusLabels(
   labels: SyllabusLabel[],
 ): FlatStructureQuestion[] {
   const byKey = new Map<string, SyllabusLabel>();
+  const byNormalizedKey = new Map<string, SyllabusLabel>();
   for (const label of labels) {
     const key = textOf(label.questionKey);
-    if (key) byKey.set(key, label);
+    if (!key) continue;
+    byKey.set(key, label);
+    byNormalizedKey.set(normalizeQuestionKeyForLookup(key), label);
   }
   return rows.map((row) => {
     const label =
       byKey.get(row.questionKey) ||
-      byKey.get(formatQuestionKey(row.parentKey, row.partKey));
+      byKey.get(formatQuestionKey(row.parentKey, row.partKey)) ||
+      byNormalizedKey.get(normalizeQuestionKeyForLookup(row.questionKey)) ||
+      byNormalizedKey.get(normalizeQuestionKeyForLookup(formatQuestionKey(row.parentKey, row.partKey)));
     if (!label) return row;
     const topic = mergeBilingualField(row, label, "topic");
     const itemType = mergeBilingualField(row, label, "itemType");

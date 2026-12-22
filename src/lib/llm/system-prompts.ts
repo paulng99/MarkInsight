@@ -43,6 +43,7 @@ const SUBMISSION_SCORING_SCHEMA = `{
   "scores": [
     {
       "questionKey": "string",
+      "recognizedAnswer": "string",
       "topic": "string",
       "itemType": "string",
       "score": "number",
@@ -59,21 +60,21 @@ const SUBMISSION_SCORING_SCHEMA = `{
 /** Appended at request time so older saved prompts still return a revision report. */
 export const SCORING_PROMPT_ADDENDUM = [
   "Additional output rules, even if the schema above omits them:",
-  "Each question includes the uploaded question wording, the official answer copied from the uploaded answer key, and the marking criteria copied from that answer key.",
+  "Each question includes the uploaded question wording, the official answer copied from the uploaded answer key, the marking criteria copied from that answer key, and any Stage-1 transcription of the student script.",
+  "FIRST inspect the attached student script image(s) carefully and verify what the student actually wrote, circled, ticked, crossed out, or drew.",
+  'Put the exact verified student answer (steps/final value/selected option) into "recognizedAnswer". If blank or unattempted, set recognizedAnswer to "未作答 / Blank" and award 0. NEVER copy the official answer into recognizedAnswer.',
   "Award marks only as those marking criteria describe. Accept only answers the criteria accept, including stated alternatives.",
   "Do not award a method the criteria do not allow. Do not withhold a mark the criteria award. Do not change maxScore.",
   "If the student's working matches the official answer, give the marks the criteria assign to that point.",
   "Return one scores item for every question in the provided list. Do not skip a question.",
-  "The student will revise from this report. For each question, judge that student's own working:",
-  "didWell — what this answer got right. Cite the actual step, idea, or wording. If little was correct, name what was at least attempted.",
-  "weakness — the precise gap: a missing concept, a broken step, or incomplete reasoning. Do not stop at the topic name.",
-  "mistakesToWatch — the concrete slips to avoid next time, such as a wrong sign, a missing unit, a formula used out of place, or a conclusion with no working.",
-  "howToImprove — two to four actions the student can practise, written as separate steps, tied to this question.",
+  "Keep every text section concise (1–2 concrete sentences, no repetitive filler):",
+  "didWell — cite the actual step, idea, or wording the student got right (or what was attempted if little was correct).",
+  "weakness — name the precise gap (missing concept, broken step, or wrong value/reason).",
+  "mistakesToWatch — concrete slips to avoid next time (sign, unit, formula misuse, missing working).",
+  "howToImprove — two to three short, actionable practice steps tied to this question.",
   'Write didWell, weakness, mistakesToWatch, and howToImprove in both Traditional Chinese (Hong Kong) and English, each as {"zh":"...","en":"..."}.',
-  'Also return studyFocus as {"zh":"...","en":"..."}: the two to four highest-priority revision points for the whole paper, in the order the student should study them.',
-  "feedback is one short overall comment in the language of the script. It does not replace the four sections.",
-  "A full-mark answer still needs what was solid and one thing to keep careful about. A low-mark answer still needs the first thing to practise.",
-  "Do not reuse the same sentences across questions. No markdown.",
+  'studyFocus is {"zh":"...","en":"..."} (may be empty for single-question batches; the whole-paper focus is written after scoring).',
+  "feedback is one short overall sentence in the language of the script. No markdown.",
 ].join(" ");
 
 /** Instruction text only. Required JSON lives in DEFAULT_OUTPUT_SCHEMAS. */
@@ -92,13 +93,10 @@ export const DEFAULT_SYSTEM_PROMPT_BODIES: Record<SystemPromptKey, string> = {
     "(8) No markdown.",
   submission_scoring:
     "You write a revision report for a Hong Kong secondary-school student after scoring their exam script. " +
+    "First read and verify the student's actual handwritten, circled, or drawn answer from the attached script image(s) and write it into recognizedAnswer (never confuse the official answer with the student's work; mark unattempted items as 未作答 / Blank). " +
     "Score only against the uploaded question, the official answer, and the marking criteria supplied with each question. " +
-    "Those texts come from the uploaded question paper and answer key. Do not replace them with your own mark scheme. " +
-    "Every question needs four sections the student can revise from: what they did well, the specific weakness, " +
-    "mistakes to watch next time, and how to improve. " +
-    "Be concrete. Name the step, idea, unit, or wording. " +
-    "A full-mark answer still says what was solid and one thing to keep careful about. " +
-    "A low-mark answer still gives the first thing to practise. " +
+    "Do not replace them with your own mark scheme. " +
+    "Every question needs four concise sections: what they did well, the specific weakness, mistakes to watch next time, and how to improve (1–2 concrete sentences each). " +
     "Write those four sections, and the whole-paper studyFocus, in both Traditional Chinese (Hong Kong) and English. " +
     "Write the short feedback in the language of the script. No markdown.",
 };
@@ -128,8 +126,8 @@ export const SYSTEM_PROMPT_CONTRACTS: Record<SystemPromptKey, string> = {
     "itemType is the question format. questionCategory, assessmentObjective, and difficultyPoints are required outputs.",
   submission_scoring:
     "Score a student script against a known question list and write a revision report. " +
-    'The model must reply with JSON only: {"studyFocus":{"zh":"string","en":"string"},"scores":[{"questionKey":"string","topic":"string","itemType":"string","score":number,"maxScore":number,"feedback":"string","didWell":{"zh":"string","en":"string"},"weakness":{"zh":"string","en":"string"},"mistakesToWatch":{"zh":"string","en":"string"},"howToImprove":{"zh":"string","en":"string"}}]}. ' +
-    "Every question needs what went well, the weakness, mistakes to watch, and how to improve, in Traditional Chinese (Hong Kong) and English. " +
+    'The model must reply with JSON only: {"studyFocus":{"zh":"string","en":"string"},"scores":[{"questionKey":"string","recognizedAnswer":"string","topic":"string","itemType":"string","score":number,"maxScore":number,"feedback":"string","didWell":{"zh":"string","en":"string"},"weakness":{"zh":"string","en":"string"},"mistakesToWatch":{"zh":"string","en":"string"},"howToImprove":{"zh":"string","en":"string"}}]}. ' +
+    "recognizedAnswer must record what the student actually wrote before awarding marks. Every question needs what went well, the weakness, mistakes to watch, and how to improve, in Traditional Chinese (Hong Kong) and English. " +
     "studyFocus is the order the student should revise.",
 };
 

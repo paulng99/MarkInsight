@@ -397,7 +397,9 @@ export async function resolveAnalysisLlmModelForNewJob(
   schoolId: string,
 ): Promise<string> {
   const choices = await listAnalysisModelChoices();
-  const fallback = choices[0]?.id ?? getOpenRouterModelAllowlist()[0];
+  const allowlist = getOpenRouterModelAllowlist();
+  const preferredDefault = allowlist.find((id) => choices.some((c) => c.id === id));
+  const fallback = preferredDefault ?? choices[0]?.id ?? allowlist[0];
   if (!fallback) {
     throw new Error("Analysis model catalog is empty");
   }

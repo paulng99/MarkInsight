@@ -694,10 +694,13 @@ export function TeacherExamDetail({
               </p>
             ) : null}
             <QuestionStructureList
+              examId={examId}
               groups={groups}
               activeKey={running ? progress?.questionKey ?? null : null}
               locale={locale}
               t={t}
+              editable={!archived && !running}
+              onSaved={() => void load()}
             />
           </>
         )}
@@ -780,15 +783,21 @@ export function TeacherExamDetail({
 }
 
 function QuestionStructureList({
+  examId,
   groups,
   activeKey,
   locale,
   t,
+  editable,
+  onSaved,
 }: {
+  examId: string;
   groups: StructureQuestionGroup[];
   activeKey: string | null;
   locale: Locale;
   t: Dictionary;
+  editable: boolean;
+  onSaved: () => void;
 }) {
   useEffect(() => {
     if (!activeKey) return;
@@ -823,6 +832,14 @@ function QuestionStructureList({
                 <span className="font-semibold text-[var(--ink)]">{group.maxScore}</span>
               </p>
             </div>
+            {!single && group.stem.trim() ? (
+              <div className="mt-2 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2">
+                <p className="text-xs font-semibold text-[var(--muted)]">{t.examStructureStem}</p>
+                <p className="mt-1 whitespace-pre-wrap text-sm leading-relaxed text-[var(--ink)]">
+                  {group.stem}
+                </p>
+              </div>
+            ) : null}
             {single ? (
               <TeachingBlock
                 label={t.examStructureTeaching}
@@ -845,20 +862,33 @@ function QuestionStructureList({
                 </>
               ) : null}
             </div>
-            {single ? (
-              <QuestionMeta
-                objectiveLabel={t.examStructureObjective}
-                difficultyLabel={t.examStructureDifficulty}
-                objective={text(
-                  only?.assessmentObjectiveZh || group.assessmentObjectiveZh,
-                  only?.assessmentObjectiveEn || group.assessmentObjectiveEn,
-                )}
-                difficulty={text(
-                  only?.difficultyPointsZh || group.difficultyPointsZh,
-                  only?.difficultyPointsEn || group.difficultyPointsEn,
-                )}
-                locale={locale}
-              />
+            {single && only ? (
+              <>
+                <QuestionMeta
+                  objectiveLabel={t.examStructureObjective}
+                  difficultyLabel={t.examStructureDifficulty}
+                  objective={text(
+                    only.assessmentObjectiveZh || group.assessmentObjectiveZh,
+                    only.assessmentObjectiveEn || group.assessmentObjectiveEn,
+                  )}
+                  difficulty={text(
+                    only.difficultyPointsZh || group.difficultyPointsZh,
+                    only.difficultyPointsEn || group.difficultyPointsEn,
+                  )}
+                  locale={locale}
+                />
+                <PartWordingAndMarking
+                  examId={examId}
+                  questionKey={only.questionKey}
+                  prompt={only.prompt || group.stem}
+                  maxScore={only.maxScore}
+                  modelAnswer={only.modelAnswer ?? ""}
+                  markingCriteria={only.markingCriteria ?? ""}
+                  editable={editable}
+                  t={t}
+                  onSaved={onSaved}
+                />
+              </>
             ) : (
               <ul className="mt-3 space-y-3">
                 {group.parts.map((part) => (
@@ -889,6 +919,17 @@ function QuestionStructureList({
                       difficulty={text(part.difficultyPointsZh, part.difficultyPointsEn)}
                       locale={locale}
                     />
+                    <PartWordingAndMarking
+                      examId={examId}
+                      questionKey={part.questionKey}
+                      prompt={part.prompt}
+                      maxScore={part.maxScore}
+                      modelAnswer={part.modelAnswer ?? ""}
+                      markingCriteria={part.markingCriteria ?? ""}
+                      editable={editable}
+                      t={t}
+                      onSaved={onSaved}
+                    />
                   </li>
                 ))}
               </ul>
@@ -897,6 +938,192 @@ function QuestionStructureList({
         );
       })}
     </ul>
+  );
+}
+
+function PartWordingAndMarking({
+  examId,
+  questionKey,
+  prompt,
+  maxScore,
+  modelAnswer,
+  markingCriteria,
+  editable,
+  t,
+  onSaved,
+}: {
+  examId: string;
+  questionKey: string;
+  prompt: string;
+  maxScore: number;
+  modelAnswer: string;
+  markingCriteria: string;
+  editable: boolean;
+  t: Dictionary;
+  onSaved: () => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [draftMaxScore, setDraftMaxScore] = useState(String(maxScore));
+  const [draftPrompt, setDraftPrompt] = useState(prompt);
+  const [draftModelAnswer, setDraftModelAnswer] = useState(modelAnswer);
+  const [draftCriteria, setDraftCriteria] = useState(markingCriteria);
+
+  const hasCriteria = Boolean(markingCriteria.trim());
+
+  function beginEdit() {
+    setDraftMaxScore(String(maxScore));
+    setDraftPrompt(prompt);
+    setDraftModelAnswer(modelAnswer);
+    setDraftCriteria(markingCriteria);
+    setError(null);
+    setEditing(true);
+  }
+
+  async function save(e: React.FormEvent) {
+    e.preventDefault();
+    const numeric = Number(draftMaxScore);
+    if (!Number.isFinite(numeric) || numeric < 0 || numeric > 500) {
+      setError(t.examStructureSaveError);
+      return;
+    }
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await fetch(`/api/exams/${examId}/structure`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          questionKey,
+          maxScore: numeric,
+          prompt: draftPrompt,
+          modelAnswer: draftModelAnswer,
+          markingCriteria: draftCriteria,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setError(data.error || t.examStructureSaveError);
+        return;
+      }
+      setEditing(false);
+      onSaved();
+    } catch {
+      setError(t.examStructureSaveError);
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  if (editing) {
+    return (
+      <form
+        onSubmit={(e) => void save(e)}
+        className="mt-3 space-y-3 rounded-lg border border-primary-200 bg-primary-50/40 p-3 text-sm"
+      >
+        <div>
+          <label className="label">{t.examStructureMaxScore}</label>
+          <input
+            type="number"
+            step="0.5"
+            min="0"
+            max="500"
+            className="input w-28"
+            value={draftMaxScore}
+            onChange={(e) => setDraftMaxScore(e.target.value)}
+          />
+        </div>
+        <div>
+          <label className="label">{t.examStructurePrompt}</label>
+          <textarea
+            className="input min-h-[4.5rem]"
+            value={draftPrompt}
+            onChange={(e) => setDraftPrompt(e.target.value)}
+          />
+        </div>
+        <div>
+          <label className="label">{t.examStructureModelAnswer}</label>
+          <textarea
+            className="input min-h-[4rem]"
+            value={draftModelAnswer}
+            onChange={(e) => setDraftModelAnswer(e.target.value)}
+          />
+        </div>
+        <div>
+          <label className="label">{t.examStructureMarkingCriteria}</label>
+          <textarea
+            className="input min-h-[4.5rem]"
+            value={draftCriteria}
+            onChange={(e) => setDraftCriteria(e.target.value)}
+          />
+        </div>
+        {error ? <p className="text-xs font-medium text-rose-700">{error}</p> : null}
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="submit" disabled={saving} className="btn btn-primary btn-sm">
+            {saving ? t.examStructureSaving : t.examStructureSave}
+          </button>
+          <button
+            type="button"
+            disabled={saving}
+            className="btn btn-ghost btn-sm"
+            onClick={() => setEditing(false)}
+          >
+            {t.cancel}
+          </button>
+        </div>
+      </form>
+    );
+  }
+
+  return (
+    <details className="mt-3 rounded-lg border border-[var(--border)] bg-[var(--surface-muted)] px-3 py-2 text-sm">
+      <summary className="flex cursor-pointer flex-wrap items-center justify-between gap-2 font-medium text-[var(--ink)]">
+        <span className="inline-flex items-center gap-2">
+          <span>
+            {t.examStructurePrompt} / {t.examStructureMarkingCriteria}
+          </span>
+          <span className={`badge ${hasCriteria ? "badge-success" : "badge-warn"}`}>
+            {hasCriteria ? t.examStructureMarkingCriteria : t.examStructureMarkingMissing}
+          </span>
+        </span>
+        {editable ? (
+          <button
+            type="button"
+            className="btn btn-ghost btn-sm"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              beginEdit();
+            }}
+          >
+            {t.examStructureEdit}
+          </button>
+        ) : null}
+      </summary>
+      <div className="mt-3 space-y-2 border-t border-[var(--border)] pt-2">
+        <div>
+          <p className="text-xs font-semibold text-[var(--muted)]">{t.examStructurePrompt}</p>
+          <p className="mt-0.5 whitespace-pre-wrap text-[var(--ink)]">
+            {prompt.trim() || "—"}
+          </p>
+        </div>
+        <div>
+          <p className="text-xs font-semibold text-[var(--muted)]">{t.examStructureModelAnswer}</p>
+          <p className="mt-0.5 whitespace-pre-wrap text-[var(--ink)]">
+            {modelAnswer.trim() || "—"}
+          </p>
+        </div>
+        <div>
+          <p className="text-xs font-semibold text-[var(--muted)]">
+            {t.examStructureMarkingCriteria}
+          </p>
+          <p className="mt-0.5 whitespace-pre-wrap text-[var(--ink)]">
+            {markingCriteria.trim() || t.examStructureMarkingMissing}
+          </p>
+        </div>
+      </div>
+    </details>
   );
 }
 

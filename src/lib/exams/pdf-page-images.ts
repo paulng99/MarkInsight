@@ -1,6 +1,10 @@
-import { readResolvedImage, type ResolvedPdfImage } from "@/lib/exams/pdf-image-lookup";
-import { getObjectBytes, isPdfMime } from "@/lib/storage";
+import { createHash } from "node:crypto";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
 import { deflateSync } from "node:zlib";
+import { encodeRgbToJpeg, normalizeImageBuffer, renderPdfToJpegBuffers } from "@/lib/exams/image-preprocess";
+import { readResolvedImage, type ResolvedPdfImage } from "@/lib/exams/pdf-image-lookup";
+import { getObjectBytes, isImageMime, isPdfMime } from "@/lib/storage";
 
 export type ScanPage = {
   fileName: string;
@@ -8,6 +12,24 @@ export type ScanPage = {
   page: number;
   pageCount: number;
   dataUrl: string;
+};
+
+export type RenderedAssetPage = {
+  fileName: string;
+  role: "paper" | "scheme" | "script";
+  /** 1-based global page number within this role. */
+  page: number;
+  /** Total pages across all assets of this role. */
+  pageCount: number;
+  dataUrl: string;
+  extractedText?: string;
+};
+
+export type AssetRefForRender = {
+  kind: string;
+  storageKey: string;
+  mimeType?: string | null;
+  fileName?: string | null;
 };
 
 const MAX_EDGE = 1280;
@@ -158,17 +180,319 @@ function toRgb(
   return rgb;
 }
 
-function roleFromName(fileName: string): "paper" | "scheme" | null {
-  if (/\b(ans|answer|answers|marking|scheme)\b/i.test(fileName)) return "scheme";
-  if (/(試題|試卷|question)/i.test(fileName)) return "paper";
+function roleFromKind(kind: string): "paper" | "scheme" | "script" | null {
+  if (kind === "QUESTION_PAPER") return "paper";
+  if (kind === "ANSWER_KEY") return "scheme";
+  if (kind === "STUDENT_SCRIPT") return "script";
   return null;
+}
+
+function isImageAsset(ref: AssetRefForRender): boolean {
+  if (isImageMime(ref.mimeType)) return true;
+  const lower = (ref.fileName || ref.storageKey).toLowerCase();
+  return lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png");
+}
+
+function isPdfAsset(ref: AssetRefForRender): boolean {
+  if (isPdfMime(ref.mimeType)) return true;
+  return (ref.fileName || ref.storageKey).toLowerCase().endsWith(".pdf");
 }
 
 type PdfImage = ResolvedPdfImage;
 
+type CachedMeta = {
+  pageCount: number;
+  extractedTexts?: string[];
+};
+
+function cacheDirFor(storageKey: string, maxEdge: number, dpi: number): string {
+  const hash = createHash("sha256")
+    .update(`${storageKey}:${maxEdge}:${dpi}:v1`)
+    .digest("hex")
+    .slice(0, 24);
+  return path.join(process.cwd(), ".data", "rendered-pages", hash);
+}
+
+function pageFileName(index: number): string {
+  return `page-${String(index + 1).padStart(3, "0")}.jpg`;
+}
+
+async function readCachedPages(
+  dir: string,
+): Promise<Array<{ buffer: Buffer; extractedText?: string }> | null> {
+  try {
+    const metaRaw = await readFile(path.join(dir, "meta.json"), "utf8");
+    const meta = JSON.parse(metaRaw) as CachedMeta;
+    if (!meta || typeof meta.pageCount !== "number" || meta.pageCount < 1) return null;
+    const files = await readdir(dir);
+    const out: Array<{ buffer: Buffer; extractedText?: string }> = [];
+    for (let i = 0; i < meta.pageCount; i++) {
+      const name = pageFileName(i);
+      if (!files.includes(name)) return null;
+      const buffer = await readFile(path.join(dir, name));
+      if (buffer.length === 0) return null;
+      const text = meta.extractedTexts?.[i];
+      out.push({
+        buffer,
+        ...(text && text.trim() ? { extractedText: text.trim() } : {}),
+      });
+    }
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+async function writeCachedPages(
+  dir: string,
+  pages: Array<{ buffer: Buffer; extractedText?: string }>,
+): Promise<void> {
+  if (pages.length === 0) return;
+  try {
+    await mkdir(dir, { recursive: true });
+    for (let i = 0; i < pages.length; i++) {
+      await writeFile(path.join(dir, pageFileName(i)), pages[i]!.buffer);
+    }
+    const meta: CachedMeta = {
+      pageCount: pages.length,
+      extractedTexts: pages.map((page) => page.extractedText ?? ""),
+    };
+    await writeFile(path.join(dir, "meta.json"), JSON.stringify(meta), "utf8");
+  } catch (error) {
+    console.warn(
+      "[pdf-page-images] cache write failed",
+      error instanceof Error ? error.message : "error",
+    );
+  }
+}
+
+async function extractPdfTexts(bytes: Buffer): Promise<string[]> {
+  try {
+    const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+    const doc = await pdfjs
+      .getDocument({
+        data: new Uint8Array(bytes),
+        password: "",
+        disableWorker: true,
+        isEvalSupported: false,
+        verbosity: 0,
+      } as Parameters<typeof pdfjs.getDocument>[0])
+      .promise;
+    const texts: string[] = [];
+    for (let n = 1; n <= doc.numPages; n++) {
+      const page = await doc.getPage(n);
+      const content = await page.getTextContent();
+      const text = content.items
+        .map((item) => ("str" in item ? item.str : ""))
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      texts.push(text);
+    }
+    return texts;
+  } catch {
+    return [];
+  }
+}
+
 /**
- * Scanned or encrypted PDFs often cannot be read as files by the model.
- * Decrypt each page locally and return an upright image.
+ * Fallback used only when `pdftoppm` is not available: extract largest embedded image
+ * per page from scanned PDFs and encode as compact JPEG via sharp (or PNG if sharp fails).
+ */
+async function extractEmbeddedScanJpegs(
+  bytes: Buffer,
+  maxEdge: number,
+  onPage?: (update: { page: number; pageCount: number }) => void | Promise<void>,
+): Promise<Array<{ buffer: Buffer; mime: "image/jpeg" | "image/png" }>> {
+  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
+  const doc = await pdfjs
+    .getDocument({
+      data: new Uint8Array(bytes),
+      password: "",
+      disableWorker: true,
+      isEvalSupported: false,
+      verbosity: 0,
+    } as Parameters<typeof pdfjs.getDocument>[0])
+    .promise;
+
+  // Check whether this PDF actually has image-only scanned pages.
+  let textChars = 0;
+  const pageCount = doc.numPages;
+  const sample = Math.min(pageCount, 2);
+  for (let n = 1; n <= sample; n++) {
+    const page = await doc.getPage(n);
+    const content = await page.getTextContent();
+    textChars += content.items
+      .map((item) => ("str" in item ? item.str : ""))
+      .join(" ")
+      .trim().length;
+  }
+  if (textChars / Math.max(1, sample) > 80) return [];
+
+  const out: Array<{ buffer: Buffer; mime: "image/jpeg" | "image/png" }> = [];
+  for (let n = 1; n <= pageCount; n++) {
+    await onPage?.({ page: n, pageCount });
+    const page = await doc.getPage(n);
+    const ops = await page.getOperatorList();
+    let best: PdfImage | null = null;
+    for (let i = 0; i < ops.fnArray.length; i++) {
+      if (ops.fnArray[i] !== pdfjs.OPS.paintImageXObject) continue;
+      const name = String(ops.argsArray[i]?.[0] ?? "");
+      if (!name) continue;
+      const img = readResolvedImage([page.objs, page.commonObjs], name);
+      if (!img) continue;
+      if (!best || img.width * img.height > best.width * best.height) best = img;
+    }
+    if (!best) continue;
+    const upright = rotateRgb(
+      toRgb(best.data, best.width, best.height, best.kind),
+      best.width,
+      best.height,
+      page.rotate || 0,
+    );
+    const jpeg = await encodeRgbToJpeg(upright.rgb, upright.width, upright.height, {
+      maxEdge,
+      quality: 85,
+    });
+    if (jpeg) {
+      out.push({ buffer: jpeg, mime: "image/jpeg" });
+    } else {
+      const fitted = fitRgb(upright.rgb, upright.width, upright.height, maxEdge);
+      out.push({ buffer: encodePng(fitted.rgb, fitted.width, fitted.height), mime: "image/png" });
+    }
+  }
+  return out;
+}
+
+/**
+ * Render QUESTION_PAPER / ANSWER_KEY / STUDENT_SCRIPT assets to upright JPEG page data URLs.
+ * Strictly respects `ref.kind` (never guesses paper vs answer key by filename or page count).
+ * Caches rendered JPEGs on disk under `.data/rendered-pages/<hash>/` for instant re-use.
+ */
+export async function renderAssetsToPages(
+  refs: readonly AssetRefForRender[],
+  options?: {
+    roles?: Array<"paper" | "scheme" | "script">;
+    maxEdge?: number;
+    dpi?: number;
+    onPage?: (update: { role: "paper" | "scheme" | "script"; page: number; pageCount: number }) => void | Promise<void>;
+  },
+): Promise<RenderedAssetPage[]> {
+  const allowedRoles = options?.roles ? new Set(options.roles) : null;
+  const maxEdge = options?.maxEdge ?? 1800;
+  const dpi = options?.dpi ?? 180;
+
+  const grouped = new Map<"paper" | "scheme" | "script", RenderedAssetPage[]>();
+
+  for (const ref of refs) {
+    const role = roleFromKind(ref.kind);
+    if (!role) continue;
+    if (allowedRoles && !allowedRoles.has(role)) continue;
+
+    const fileName = ref.fileName?.trim() || ref.storageKey.split("/").pop() || `${role}.pdf`;
+    const cacheDir = cacheDirFor(ref.storageKey, maxEdge, dpi);
+    const bucket = grouped.get(role) ?? [];
+
+    const cached = await readCachedPages(cacheDir);
+    if (cached && cached.length > 0) {
+      for (const page of cached) {
+        bucket.push({
+          fileName,
+          role,
+          page: 0,
+          pageCount: 0,
+          dataUrl: `data:image/jpeg;base64,${page.buffer.toString("base64")}`,
+          ...(page.extractedText ? { extractedText: page.extractedText } : {}),
+        });
+      }
+      grouped.set(role, bucket);
+      continue;
+    }
+
+    if (isImageAsset(ref)) {
+      const bytes = await getObjectBytes(ref.storageKey);
+      const normalized = await normalizeImageBuffer(bytes, { maxEdge, quality: 85 });
+      await writeCachedPages(cacheDir, [{ buffer: normalized.buffer }]);
+      bucket.push({
+        fileName,
+        role,
+        page: 0,
+        pageCount: 0,
+        dataUrl: normalized.dataUrl,
+      });
+      await options?.onPage?.({ role, page: bucket.length, pageCount: bucket.length });
+      grouped.set(role, bucket);
+      continue;
+    }
+
+    if (!isPdfAsset(ref)) continue;
+
+    const bytes = await getObjectBytes(ref.storageKey);
+    const renderedBuffers = await renderPdfToJpegBuffers(bytes, { dpi, maxEdge, quality: 85 });
+    if (renderedBuffers && renderedBuffers.length > 0) {
+      const texts = await extractPdfTexts(bytes);
+      const toCache = renderedBuffers.map((buffer, idx) => {
+        const text = texts[idx]?.trim() || "";
+        return { buffer, ...(text ? { extractedText: text } : {}) };
+      });
+      await writeCachedPages(cacheDir, toCache);
+      for (let i = 0; i < toCache.length; i++) {
+        const item = toCache[i]!;
+        await options?.onPage?.({ role, page: i + 1, pageCount: toCache.length });
+        bucket.push({
+          fileName,
+          role,
+          page: 0,
+          pageCount: 0,
+          dataUrl: `data:image/jpeg;base64,${item.buffer.toString("base64")}`,
+          ...(item.extractedText ? { extractedText: item.extractedText } : {}),
+        });
+      }
+      grouped.set(role, bucket);
+      continue;
+    }
+
+    // Fallback when pdftoppm is absent: embedded image extraction for scanned PDFs.
+    const fallbackPages = await extractEmbeddedScanJpegs(bytes, maxEdge, ({ page, pageCount }) =>
+      options?.onPage?.({ role, page, pageCount }),
+    );
+    if (fallbackPages.length > 0) {
+      const jpegOnly = fallbackPages.every((item) => item.mime === "image/jpeg");
+      if (jpegOnly) {
+        await writeCachedPages(
+          cacheDir,
+          fallbackPages.map((item) => ({ buffer: item.buffer })),
+        );
+      }
+      for (const item of fallbackPages) {
+        bucket.push({
+          fileName,
+          role,
+          page: 0,
+          pageCount: 0,
+          dataUrl: `data:${item.mime};base64,${item.buffer.toString("base64")}`,
+        });
+      }
+      grouped.set(role, bucket);
+    }
+  }
+
+  // Assign contiguous 1-based page numbers and shared pageCount per role.
+  const all: RenderedAssetPage[] = [];
+  for (const [, pages] of grouped) {
+    const total = pages.length;
+    for (let i = 0; i < total; i++) {
+      pages[i]!.page = i + 1;
+      pages[i]!.pageCount = total;
+      all.push(pages[i]!);
+    }
+  }
+  return all;
+}
+
+/**
+ * Legacy helper kept for compatibility. Uses strict `ref.kind` mapping and
+ * full PDF rendering via `renderAssetsToPages` (no longer guesses by filename/pageCount).
  */
 export async function rasterizeScanPages(
   refs: Array<{
@@ -179,101 +503,23 @@ export async function rasterizeScanPages(
   }>,
   onPage?: (update: { page: number; pageCount: number }) => void | Promise<void>,
 ): Promise<ScanPage[]> {
-  const pdfjs = await import("pdfjs-dist/legacy/build/pdf.mjs");
-  const scans: Array<{
-    fileName: string;
-    role: "paper" | "scheme" | null;
-    pageCount: number;
-    bytes: Uint8Array;
-  }> = [];
-
-  for (const ref of refs) {
-    if (ref.kind === "SYLLABUS") continue;
-    if (!isPdfMime(ref.mimeType) && !ref.storageKey.toLowerCase().endsWith(".pdf")) continue;
-    const bytes = await getObjectBytes(ref.storageKey);
-    const doc = await pdfjs
-      .getDocument({
-        data: new Uint8Array(bytes),
-        password: "",
-        disableWorker: true,
-        isEvalSupported: false,
-        verbosity: 0,
-      } as Parameters<typeof pdfjs.getDocument>[0])
-      .promise;
-
-    let textChars = 0;
-    const pageCount = doc.numPages;
-    const sample = Math.min(pageCount, 2);
-    for (let n = 1; n <= sample; n++) {
-      const page = await doc.getPage(n);
-      const content = await page.getTextContent();
-      textChars += content.items
-        .map((item) => ("str" in item ? item.str : ""))
-        .join(" ")
-        .trim().length;
-    }
-    if (textChars / sample > 80) continue;
-
-    const fileName = ref.fileName?.trim() || ref.storageKey.split("/").pop() || "paper.pdf";
-    scans.push({
-      fileName,
-      role: roleFromName(fileName),
-      pageCount,
-      bytes: new Uint8Array(bytes),
-    });
-  }
-
-  if (scans.length === 0) return [];
-  const namedPaper = scans.some((doc) => doc.role === "paper");
-  const namedScheme = scans.some((doc) => doc.role === "scheme");
-  if (!namedPaper || !namedScheme) {
-    const paperDoc = scans.reduce((best, doc) => (doc.pageCount > best.pageCount ? doc : best));
-    for (const doc of scans) doc.role = doc === paperDoc ? "paper" : "scheme";
-  }
-
-  const pages: ScanPage[] = [];
-  for (const scan of scans) {
-    if (scan.role !== "paper") continue;
-    const doc = await pdfjs
-      .getDocument({
-        data: scan.bytes,
-        password: "",
-        disableWorker: true,
-        isEvalSupported: false,
-        verbosity: 0,
-      } as Parameters<typeof pdfjs.getDocument>[0])
-      .promise;
-    for (let n = 1; n <= scan.pageCount; n++) {
-      await onPage?.({ page: n, pageCount: scan.pageCount });
-      const page = await doc.getPage(n);
-      const ops = await page.getOperatorList();
-      let best: PdfImage | null = null;
-      for (let i = 0; i < ops.fnArray.length; i++) {
-        if (ops.fnArray[i] !== pdfjs.OPS.paintImageXObject) continue;
-        const name = String(ops.argsArray[i]?.[0] ?? "");
-        if (!name) continue;
-        const img = readResolvedImage([page.objs, page.commonObjs], name);
-        if (!img) continue;
-        if (!best || img.width * img.height > best.width * best.height) best = img;
-      }
-      if (!best) continue;
-      const upright = rotateRgb(
-        toRgb(best.data, best.width, best.height, best.kind),
-        best.width,
-        best.height,
-        page.rotate || 0,
-      );
-      const fitted = fitRgb(upright.rgb, upright.width, upright.height);
-      const png = encodePng(fitted.rgb, fitted.width, fitted.height);
-      pages.push({
-        fileName: scan.fileName,
-        role: "paper",
-        page: n,
-        pageCount: scan.pageCount,
-        dataUrl: `data:image/png;base64,${png.toString("base64")}`,
-      });
-    }
-  }
-
-  return pages;
+  const rendered = await renderAssetsToPages(refs, {
+    roles: ["paper", "scheme"],
+    maxEdge: 1800,
+    dpi: 180,
+    onPage: onPage
+      ? ({ role, page, pageCount }) => {
+          if (role === "paper") return onPage({ page, pageCount });
+        }
+      : undefined,
+  });
+  return rendered
+    .filter((page): page is RenderedAssetPage & { role: "paper" | "scheme" } => page.role === "paper" || page.role === "scheme")
+    .map((page) => ({
+      fileName: page.fileName,
+      role: page.role,
+      page: page.page,
+      pageCount: page.pageCount,
+      dataUrl: page.dataUrl,
+    }));
 }

@@ -166,3 +166,41 @@ test("clamps each question score to 0..maxScore and overall ratio to 0..1", () =
   const pct = clampScoreRatio(totalScore, totalMax) * 100;
   assert.ok(pct >= 0 && pct <= 100);
 });
+
+test("matches normalized nested keys, extracts recognizedAnswer, and deduplicates duplicates", () => {
+  const parsed = parseSubmissionScorePayload(
+    {
+      scores: [
+        {
+          questionKey: "1(b)(i)",
+          recognizedAnswer: "v = u + at = 2 + 3(4) = 14 m/s",
+          score: 2,
+          maxScore: 2,
+        },
+        {
+          questionKey: "Q1b(i)",
+          recognizedAnswer: "duplicate entry ignored",
+          score: 0,
+          maxScore: 2,
+        },
+        {
+          questionKey: "Q1(a)",
+          studentAnswer: "x = 4",
+          score: 4,
+          maxScore: 4,
+        },
+      ],
+    },
+    [
+      { questionKey: "1(b(i))", topic: "力學", itemType: "計算", maxScore: 2 },
+      { questionKey: "1(a)", topic: "代數", itemType: "計算", maxScore: 4 },
+    ],
+  );
+  assert.equal(parsed.scores.length, 2);
+  assert.equal(parsed.scores[0]?.questionKey, "1(b(i))");
+  assert.equal(parsed.scores[0]?.recognizedAnswer, "v = u + at = 2 + 3(4) = 14 m/s");
+  assert.equal(parsed.scores[0]?.score, 2);
+  assert.equal(parsed.scores[1]?.questionKey, "1(a)");
+  assert.equal(parsed.scores[1]?.recognizedAnswer, "x = 4");
+});
+

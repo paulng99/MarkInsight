@@ -27,15 +27,27 @@ export async function GET(_request: Request, context: Ctx) {
         scriptIds.length === 0
           ? []
           : await prisma.submission.findMany({
-              where: { assetId: { in: scriptIds }, schoolId: exam.schoolId },
-              include: { student: { select: { name: true, email: true } } },
+              where: {
+                schoolId: exam.schoolId,
+                OR: [
+                  { assetId: { in: scriptIds } },
+                  { pages: { some: { id: { in: scriptIds } } } },
+                ],
+              },
+              include: {
+                student: { select: { name: true, email: true } },
+                pages: { select: { id: true } },
+              },
             });
-      const studentByAsset = new Map(
-        scripts.map((row) => [
-          row.assetId,
-          row.student.name?.trim() || row.student.email.split("@")[0] || null,
-        ]),
-      );
+      const studentByAsset = new Map<string, string | null>();
+      for (const row of scripts) {
+        const displayName =
+          row.student.name?.trim() || row.student.email.split("@")[0] || null;
+        if (row.assetId) studentByAsset.set(row.assetId, displayName);
+        for (const page of row.pages) {
+          studentByAsset.set(page.id, displayName);
+        }
+      }
       return NextResponse.json({
         exam: {
           id: exam.id,

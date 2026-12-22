@@ -15,7 +15,7 @@ const buildCommit = resolveBuildCommit();
 
 const nextConfig: NextConfig = {
   output: "standalone",
-  serverExternalPackages: ["pdfjs-dist"],
+  serverExternalPackages: ["pdfjs-dist", "sharp"],
   env: {
     // Sourced from package.json at build time — bump version there only.
     NEXT_PUBLIC_APP_VERSION: packageJson.version,

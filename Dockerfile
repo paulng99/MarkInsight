@@ -23,7 +23,7 @@ RUN npx next build
 
 FROM node:22-alpine AS runner
 WORKDIR /app
-RUN apk add --no-cache libc6-compat openssl \
+RUN apk add --no-cache libc6-compat openssl poppler-utils poppler-data \
   && addgroup --system --gid 1001 nodejs \
   && adduser --system --uid 1001 nextjs
 
@@ -55,6 +55,7 @@ RUN sed -i 's/\r$//' /app/entrypoint.sh \
     /app/.data/uploads \
     /app/.data/exam-structure \
     /app/.data/job-progress \
+    /app/.data/rendered-pages \
   && chown -R nextjs:nodejs /app/.data /app/prisma /app/public /app/scripts
 
 USER nextjs

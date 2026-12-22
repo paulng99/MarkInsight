@@ -11,6 +11,7 @@ export type ScoreRow = {
   itemType: string;
   score: number;
   maxScore: number;
+  recognizedAnswer?: string | null;
   feedback?: string | null;
   didWellZh?: string | null;
   didWellEn?: string | null;

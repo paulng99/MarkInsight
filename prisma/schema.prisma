@@ -410,6 +410,8 @@ model QuestionScore {
   itemType     String
   score        Float
   maxScore     Float
+  /// Verbatim summary of what the analysis model recognized as the student's written answer.
+  recognizedAnswer String @default("") @db.Text
   /// Optional short comment; the study sections below are the revision report.
   feedback     String?
   /// What this answer got right. Traditional Chinese (Hong Kong).

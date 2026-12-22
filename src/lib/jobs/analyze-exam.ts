@@ -20,7 +20,7 @@ import { ANALYSIS_TIMEOUT_ZH } from "@/lib/llm/timeout";
 import { sumUsage } from "@/lib/llm/usage";
 import { resolveSystemPrompt } from "@/lib/llm/system-prompts";
 import { assertAnalysisJobAvailable } from "@/lib/jobs/analysis-reanalyze-gate";
-import { saveJobProgress } from "@/lib/jobs/job-progress";
+import { readJobProgress, saveJobProgress } from "@/lib/jobs/job-progress";
 import { emptyAnalysisProgress, type AnalysisProgress } from "@/lib/jobs/progress-types";
 import { prisma } from "@/lib/prisma";
 import { resolveAnalysisLlmModelForNewJob } from "@/lib/school-settings";
@@ -65,6 +65,27 @@ function schedule(jobId: string) {
   });
 }
 
+async function latestActiveTouchAt(active: {
+  id: string;
+  updatedAt: Date | null;
+  startedAt: Date | null;
+  createdAt: Date;
+}): Promise<Date> {
+  const dbTime = active.updatedAt ?? active.startedAt ?? active.createdAt;
+  try {
+    const progress = await readJobProgress(active.id);
+    if (progress?.updatedAt) {
+      const progressMs = Date.parse(progress.updatedAt);
+      if (Number.isFinite(progressMs) && progressMs > dbTime.getTime()) {
+        return new Date(progressMs);
+      }
+    }
+  } catch {
+    // Fall back to DB timestamp if progress file is missing or unreadable.
+  }
+  return dbTime;
+}
+
 export async function enqueueAnalyzeExam(payload: {
   schoolId: string;
   examId: string;
@@ -102,7 +123,7 @@ export async function enqueueAnalyzeExam(payload: {
   if (active) {
     assertAnalysisJobAvailable({
       activeStatus: active.status,
-      touchedAt: active.updatedAt ?? active.startedAt ?? active.createdAt,
+      touchedAt: await latestActiveTouchAt(active),
     });
   }
 
@@ -160,7 +181,7 @@ export async function enqueueAnalyzeSubmission(payload: {
   if (active) {
     assertAnalysisJobAvailable({
       activeStatus: active.status,
-      touchedAt: active.updatedAt ?? active.startedAt ?? active.createdAt,
+      touchedAt: await latestActiveTouchAt(active),
     });
   }
 
@@ -521,6 +542,10 @@ async function runSubmissionScoring(
   };
   await publish(progress);
   let progressChain = Promise.resolve();
+  const paperAssets = await prisma.asset.findMany({
+    where: { examId, schoolId, kind: "QUESTION_PAPER" },
+    orderBy: { createdAt: "asc" },
+  });
   const result = await llm.scoreSubmission({
     schoolId,
     examId,
@@ -532,11 +557,19 @@ async function runSubmissionScoring(
       kind: page.kind,
       storageKey: page.storageKey,
       mimeType: page.mimeType,
+      fileName: page.originalName,
     })),
     answerKeyRefs: answerKeys.map((page) => ({
       kind: page.kind,
       storageKey: page.storageKey,
       mimeType: page.mimeType,
+      fileName: page.originalName,
+    })),
+    paperRefs: paperAssets.map((page) => ({
+      kind: page.kind,
+      storageKey: page.storageKey,
+      mimeType: page.mimeType,
+      fileName: page.originalName,
     })),
     onMarkingGuides: (guides) => persistMarkingGuides(schoolId, examId, guides),
     onProgress: (update) => {
@@ -559,6 +592,7 @@ async function runSubmissionScoring(
           itemType: s.itemType,
           score: s.score,
           maxScore: s.maxScore,
+          recognizedAnswer: s.recognizedAnswer ?? "",
           feedback: s.feedback ?? null,
           didWellZh: s.didWellZh,
           didWellEn: s.didWellEn,
@@ -643,7 +677,22 @@ async function applyStructureProgress(
   });
 }
 
-/** Save answer-key guides onto the existing question rows. Does not rebuild the paper. */
+/** Refresh the JSON fallback file from the database ExamStructureItem rows. */
+export async function syncExamStructureCache(examId: string): Promise<void> {
+  const stored = await prisma.examStructureItem.findMany({
+    where: { examId },
+    orderBy: { sortIndex: "asc" },
+  });
+  const questions = stored.flatMap((row) => {
+    const question = structureItemToQuestion(row);
+    return question ? [question] : [];
+  });
+  if (questions.length > 0) {
+    await structureCache.set(examId, questions);
+  }
+}
+
+/** Save answer-key guides onto the existing question rows and keep the JSON cache in sync. */
 export async function persistMarkingGuides(
   schoolId: string,
   examId: string,
@@ -659,6 +708,7 @@ export async function persistMarkingGuides(
       },
     });
   }
+  await syncExamStructureCache(examId);
 }
 
 /** Chinese and English are stored in separate columns. The JSON file remains a fallback. */

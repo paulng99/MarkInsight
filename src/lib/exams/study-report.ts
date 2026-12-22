@@ -21,6 +21,7 @@ export type ScoredQuestion = StudyReportFields & {
   itemType: string;
   score: number;
   maxScore: number;
+  recognizedAnswer: string;
   feedback?: string;
 };
 
@@ -146,6 +147,50 @@ export function clampScoreRatio(score: number, maxScore: number): number {
   return Math.min(1, Math.max(0, score / maxScore));
 }
 
+function foldKeyChars(text: string): string {
+  return text
+    .replace(/[０-９]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xff10 + 0x30))
+    .replace(/（/g, "(")
+    .replace(/）/g, ")");
+}
+
+function stripLeadingZerosKey(parent: string): string {
+  const m = /^([A-Za-z甲乙丙丁]-?)?0*(\d+)$/.exec(parent);
+  if (!m) return parent.toLowerCase();
+  const prefix = (m[1] ?? "").toLowerCase();
+  return `${prefix}${Number(m[2])}`;
+}
+
+function normalizeLookupKey(raw: string): string {
+  let s = foldKeyChars(raw.trim());
+  s = s.replace(/^第\s*/, "").replace(/\s*題(?=\s|$|\()/g, "");
+  s = s.replace(/^[Qq]\s*(?=\d)/, "");
+  s = s.replace(/[.．、:：]\s*$/, "");
+  s = s.replace(/\s+/g, "");
+
+  const onlyParen = /^\((\d+)\)$/.exec(s);
+  if (onlyParen) return onlyParen[1];
+
+  const nestedWrapped = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)\(([a-zA-Z])\(([ivxIVX]+|\d+)\)\)$/.exec(s);
+  if (nestedWrapped) {
+    return `${stripLeadingZerosKey(nestedWrapped[1])}(${nestedWrapped[2]!.toLowerCase()})(${nestedWrapped[3]!.toLowerCase()})`;
+  }
+
+  const nested = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)(?:\(([a-zA-Z])\)\(([ivxIVX]+|\d+)\)|([a-zA-Z])\(([ivxIVX]+|\d+)\))$/.exec(s);
+  if (nested) {
+    const letter = (nested[2] ?? nested[4])!.toLowerCase();
+    const sub = (nested[3] ?? nested[5])!.toLowerCase();
+    return `${stripLeadingZerosKey(nested[1])}(${letter})(${sub})`;
+  }
+
+  const single = /^((?:[A-Za-z甲乙丙丁]-?)?\d+)\(?([a-zA-Z]|[ivxIVX]+)\)?$/.exec(s);
+  if (single) {
+    return `${stripLeadingZerosKey(single[1])}(${single[2]!.toLowerCase()})`;
+  }
+
+  return stripLeadingZerosKey(s);
+}
+
 export function parseSubmissionScorePayload(
   payload: unknown,
   questions: ExpectedQuestion[],
@@ -157,15 +202,27 @@ export function parseSubmissionScorePayload(
   const focus = readField(root, ["studyFocus", "revisionPlan", "overallFocus"]);
   const rawScores = Array.isArray(root.scores) ? root.scores : [];
   const byKey = new Map(questions.map((question) => [question.questionKey, question]));
+  const byNormalizedKey = new Map(
+    questions.map((question) => [normalizeLookupKey(question.questionKey), question]),
+  );
+  const seen = new Set<string>();
   const scores: ScoredQuestion[] = [];
 
   for (const item of rawScores) {
     if (!item || typeof item !== "object") continue;
     const record = item as Record<string, unknown>;
-    const questionKey = textOf(record.questionKey || record.key);
-    const question = byKey.get(questionKey);
-    if (!question) continue;
+    const rawKey = textOf(record.questionKey || record.key);
+    if (!rawKey) continue;
+    const question = byKey.get(rawKey) ?? byNormalizedKey.get(normalizeLookupKey(rawKey));
+    if (!question || seen.has(question.questionKey)) continue;
+    seen.add(question.questionKey);
     const feedback = textOf(record.feedback);
+    const recognizedAnswer = textOf(
+      record.recognizedAnswer ??
+        record.studentAnswer ??
+        record.transcribedAnswer ??
+        record.studentResponse,
+    );
     const maxScore =
       question.maxScore > 0 ? question.maxScore : Math.max(0, finiteScore(record.maxScore));
     scores.push({
@@ -174,6 +231,7 @@ export function parseSubmissionScorePayload(
       itemType: textOf(record.itemType) || question.itemType,
       score: clampQuestionScore(finiteScore(record.score), maxScore),
       maxScore,
+      recognizedAnswer,
       ...(feedback ? { feedback } : {}),
       ...readStudyReport(record),
     });
@@ -227,6 +285,7 @@ export function buildDemoStudyReport(questions: ExpectedQuestion[]): ParsedSubmi
         itemType: question.itemType,
         score,
         maxScore: question.maxScore,
+        recognizedAnswer: "",
         feedback: `第 ${key} 題步驟完整。`,
         didWellZh: `第 ${key} 題的步驟完整，答案對應「${objectiveZh}」。`,
         didWellEn: `Question ${key} has complete working, and the answer meets “${objectiveEn}”.`,
@@ -246,6 +305,7 @@ export function buildDemoStudyReport(questions: ExpectedQuestion[]): ParsedSubmi
         itemType: question.itemType,
         score,
         maxScore: question.maxScore,
+        recognizedAnswer: "",
         feedback: `第 ${key} 題只取得部分分數。`,
         didWellZh: `你已掌握${topicZh}的部分方法，第 ${key} 題開首方向正確。`,
         didWellEn: `You already have part of the method for ${topicEn}. The opening of question ${key} points the right way.`,
@@ -264,6 +324,7 @@ export function buildDemoStudyReport(questions: ExpectedQuestion[]): ParsedSubmi
       itemType: question.itemType,
       score,
       maxScore: question.maxScore,
+      recognizedAnswer: "",
       feedback: `第 ${key} 題失分較多，需要先重修概念。`,
       didWellZh: `你有嘗試作答第 ${key} 題，卷面上看得到起點。`,
       didWellEn: `You did attempt question ${key}; the script shows a starting point.`,

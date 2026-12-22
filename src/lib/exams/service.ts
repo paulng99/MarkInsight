@@ -189,7 +189,7 @@ export async function distributeExamToClasses(
         })),
       });
     }
-    await copyExamStructure(source.id, copy.id);
+    await copyExamStructure(source.schoolId, source.id, copy.id);
     created.push({ id: copy.id, classSubjectId: copy.classSubjectId, title: copy.title });
   }
 
@@ -199,7 +199,45 @@ export async function distributeExamToClasses(
   return created;
 }
 
-async function copyExamStructure(fromExamId: string, toExamId: string) {
+async function copyExamStructure(schoolId: string, fromExamId: string, toExamId: string) {
+  // Copy database ExamStructureItem rows so marking guides are preserved across classes.
+  const sourceItems = await prisma.examStructureItem.findMany({
+    where: { examId: fromExamId, schoolId },
+    orderBy: { sortIndex: "asc" },
+  });
+  if (sourceItems.length > 0) {
+    await prisma.$transaction(async (tx) => {
+      await tx.examStructureItem.deleteMany({ where: { examId: toExamId, schoolId } });
+      await tx.examStructureItem.createMany({
+        data: sourceItems.map((row) => ({
+          schoolId,
+          examId: toExamId,
+          questionKey: row.questionKey,
+          parentKey: row.parentKey,
+          partKey: row.partKey,
+          sortIndex: row.sortIndex,
+          maxScore: row.maxScore,
+          stem: row.stem,
+          prompt: row.prompt,
+          topicZh: row.topicZh,
+          topicEn: row.topicEn,
+          itemTypeZh: row.itemTypeZh,
+          itemTypeEn: row.itemTypeEn,
+          questionCategoryZh: row.questionCategoryZh,
+          questionCategoryEn: row.questionCategoryEn,
+          assessmentObjectiveZh: row.assessmentObjectiveZh,
+          assessmentObjectiveEn: row.assessmentObjectiveEn,
+          difficultyPointsZh: row.difficultyPointsZh,
+          difficultyPointsEn: row.difficultyPointsEn,
+          teachingContentZh: row.teachingContentZh,
+          teachingContentEn: row.teachingContentEn,
+          modelAnswer: row.modelAnswer,
+          markingCriteria: row.markingCriteria,
+        })),
+      });
+    });
+  }
+
   const { copyFile, mkdir } = await import("fs/promises");
   const path = await import("path");
   const dir = path.join(process.cwd(), ".data", "exam-structure");
@@ -209,7 +247,7 @@ async function copyExamStructure(fromExamId: string, toExamId: string) {
     await mkdir(dir, { recursive: true });
     await copyFile(from, to);
   } catch {
-    // Source paper may not have a structure analysis yet.
+    // Source paper may not have a JSON fallback file yet.
   }
 }
 

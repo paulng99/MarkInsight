@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  applyPrintedPartMarksOnly,
   applySyllabusLabels,
   dedupePartRows,
   reconcileToMarkAllocation,
@@ -12,12 +13,14 @@ import {
   limitToMarkAllocation,
   mergeParentRows,
   missingAllocatedQuestions,
+  normalizeQuestionKeyForLookup,
   parentsMissingParts,
   preferQuestionWording,
   questionsOffMarkAllocation,
   readMarkAllocation,
   scanBatchInstruction,
   scanPageSystemPrompt,
+  splitQuestionKey,
   usableScanQuestion,
 } from "./structure-questions.ts";
 
@@ -536,3 +539,72 @@ test("a scanned page batch must not be told to invent the rest of the paper", ()
   assert.match(instruction, /4=11/);
   assert.match(instruction, /Do not add questions that are not on these pages/);
 });
+
+test("normalizes nested and alphanumeric question keys without breaking roman parts", () => {
+  assert.equal(normalizeQuestionKeyForLookup("1(b)(i)"), "1(b)(i)");
+  assert.equal(normalizeQuestionKeyForLookup("1(b(i))"), "1(b)(i)");
+  assert.equal(normalizeQuestionKeyForLookup("Q1 b(i)"), "1(b)(i)");
+  assert.equal(normalizeQuestionKeyForLookup("第1題(b)(i)"), "1(b)(i)");
+  assert.equal(normalizeQuestionKeyForLookup("1(ii)"), "1(ii)");
+  assert.equal(normalizeQuestionKeyForLookup("A1(a)"), "a1(a)");
+
+  assert.deepEqual(splitQuestionKey("1(b)(i)"), { parentKey: "1", partKey: "b(i)" });
+  assert.deepEqual(splitQuestionKey("1(b(i))"), { parentKey: "1", partKey: "b(i)" });
+  assert.deepEqual(splitQuestionKey("A1(a)"), { parentKey: "A1", partKey: "a" });
+
+  const alphaRows = flattenRawQuestion({
+    questionKey: "A1",
+    parts: [{ partKey: "a", prompt: "State Newton's second law.", maxScore: 2 }],
+  });
+  assert.equal(
+    usableScanQuestion({
+      questionKey: alphaRows[0].parentKey,
+      partKeys: ["a"],
+      note: "",
+      rows: alphaRows,
+    }),
+    true,
+  );
+  const chineseRows = flattenRawQuestion({
+    questionKey: "甲1",
+    parts: [{ partKey: "", prompt: "解釋光的折射現象。", maxScore: 3 }],
+  });
+  assert.equal(
+    usableScanQuestion({
+      questionKey: chineseRows[0].parentKey,
+      partKeys: [],
+      note: "",
+      rows: chineseRows,
+    }),
+    true,
+  );
+});
+
+test("applySyllabusLabels matches normalized nested keys", () => {
+  const rows = flattenRawQuestion({
+    questionKey: "1",
+    parts: [{ partKey: "b(i)", prompt: "Calculate velocity.", maxScore: 2 }],
+  });
+  const updated = applySyllabusLabels(rows, [
+    { questionKey: "1(b)(i)", topicZh: "力學", topicEn: "Mechanics" },
+  ]);
+  assert.equal(updated[0]?.topicZh, "力學");
+  assert.equal(updated[0]?.topicEn, "Mechanics");
+});
+
+test("applyPrintedPartMarksOnly never fabricates fractional marks when parts are missing", () => {
+  const rows = flattenRawQuestion({
+    questionKey: "7",
+    parts: [
+      { partKey: "a", prompt: "Explain part a.", maxScore: 2 },
+      { partKey: "b", prompt: "Calculate part b.", maxScore: 2 },
+    ],
+  });
+  const result = applyPrintedPartMarksOnly(rows, { "7": 7 });
+  assert.deepEqual(result.mismatched, ["7"]);
+  assert.deepEqual(
+    result.rows.map((row) => row.maxScore),
+    [2, 2],
+  );
+});
+

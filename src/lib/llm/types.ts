@@ -107,9 +107,11 @@ export type ScoreSubmissionInput = {
   examId: string;
   submissionId: string;
   /** Student script asset ref(s). */
-  assetRefs: Array<{ kind: string; storageKey: string; mimeType?: string | null }>;
+  assetRefs: Array<{ kind: string; storageKey: string; mimeType?: string | null; fileName?: string | null }>;
   /** Uploaded answer key. Scoring copies its mark scheme before judging the script. */
-  answerKeyRefs: Array<{ kind: string; storageKey: string; mimeType?: string | null }>;
+  answerKeyRefs: Array<{ kind: string; storageKey: string; mimeType?: string | null; fileName?: string | null }>;
+  /** Optional question paper asset ref(s) for visual context when needed. */
+  paperRefs?: Array<{ kind: string; storageKey: string; mimeType?: string | null; fileName?: string | null }>;
   /** Expected items from prior exam-structure analysis. */
   questions: AnalyzeExamStructureResult["questions"];
   /** Persist guides copied from the answer key so the next run can reuse them. */
@@ -138,6 +140,7 @@ export type ScoreSubmissionResult = {
     itemType: string;
     score: number;
     maxScore: number;
+    recognizedAnswer?: string;
     feedback?: string;
     didWellZh: string;
     didWellEn: string;
